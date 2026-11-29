@@ -790,6 +790,60 @@ local function findApproachPath(root, target, failedGoals)
         end
     end
 
+    -- 3) Alternate start/goal heights. If the ground-snapped goal or the
+    --    root-height start sits off the navigation mesh, one of these usually
+    --    lands on it.
+    local feetOffset = Vector3.new(0, 2.5, 0)
+    local starts = {
+        {"root", root.Position},
+        {"feet", root.Position - feetOffset},
+    }
+    local goals = {
+        {"sprout", target.Position},
+        {"sproutAtRootY", Vector3.new(target.Position.X, root.Position.Y, target.Position.Z)},
+    }
+    if grounded[1] then
+        table.insert(goals, {"groundFeet", grounded[1] - Vector3.new(0, 3, 0)})
+    end
+    for _, s in ipairs(starts) do
+        for _, g in ipairs(goals) do
+            if not targetIsValid(target) then
+                return nil, nil, "Target disappeared"
+            end
+            local path, err = computePath(s[2], g[2], RELAXED_AGENT)
+            if path then
+                if DEBUG_PATHING then
+                    print("[Sprout Path] recovered via start=" .. s[1] .. " goal=" .. g[1])
+                end
+                return path, path:GetWaypoints(), nil, g[2]
+            end
+            record("alt-" .. s[1] .. "/" .. g[1] .. ":" .. tostring(err))
+        end
+    end
+
+    -- 4) Probe: can the navmesh route even 12 studs ahead of the player?
+    --    If so, walk that short validated hop and replan from there, which
+    --    advances toward the Sprout in small, safe steps.
+    local probeResult = "skipped"
+    if flat.Magnitude > TARGET_REACHED_DISTANCE then
+        local probeGround = projectToGround(
+            root.Position + flat.Unit * 12, target, character, root.Position.Y
+        )
+        if probeGround then
+            local path, err = computePath(root.Position, probeGround, RELAXED_AGENT)
+            if path then
+                if DEBUG_PATHING then
+                    print("[Sprout Path] using 12-stud hop route")
+                end
+                return path, path:GetWaypoints(), nil, nil
+            end
+            probeResult = tostring(err)
+        else
+            probeResult = "NoGround"
+        end
+    end
+    record("probe12:" .. probeResult)
+
     local summary
     if #grounded == 0 then
         summary = "NoGround"
