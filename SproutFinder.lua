@@ -924,8 +924,18 @@ end
 -- Fallback when PathfindingService cannot produce a route. Instead of
 -- walking blindly in a straight line it probes the way ahead with raycasts,
 -- steers around walls/props and jumps over low obstacles.
-local STEER_PROBE_LENGTH = 6
-local STEER_ANGLES = {0, 35, 70, 105, 140}
+--
+-- Anti-wobble design: a detour direction is COMMITTED to for a short time
+-- (so the character doesn't flip back toward the obstacle every tick), the
+-- straight line must be clear with some side clearance before it is resumed,
+-- and the heading is smoothed instead of snapping between directions.
+local STEER_PROBE_LENGTH = 8
+local STEER_SIDE_PROBE_LENGTH = 5
+local STEER_SIDE_ANGLE = 25
+local STEER_ANGLES = {0, 30, 60, 90, 120, 150}
+local STEER_COMMIT_TIME = 0.9
+local STEER_SIDE_MEMORY = 2.0
+local STEER_SMOOTHING = 0.35
 
 local function directWalk(humanoid, root, target, generation)
     local ignore = {SproutFolder, target}
@@ -938,16 +948,37 @@ local function directWalk(humanoid, root, target, generation)
     params.IgnoreWater = true
     params.RespectCanCollide = true
 
-    local function probe(direction, height)
+    local function rotate(vector, degrees)
+        return CFrame.Angles(0, math.rad(degrees), 0):VectorToWorldSpace(vector)
+    end
+
+    local function hit(direction, height, length)
         return workspace:Raycast(
             root.Position + Vector3.new(0, height, 0),
-            direction * STEER_PROBE_LENGTH, params
-        )
+            direction * length, params
+        ) ~= nil
+    end
+
+    -- low = knee-height ray, high = head-height ray
+    local function lane(direction)
+        return hit(direction, -1.5, STEER_PROBE_LENGTH),
+               hit(direction, 1.5, STEER_PROBE_LENGTH)
+    end
+
+    -- Clear ahead AND a little to each side, so we don't graze corners.
+    local function laneClear(direction)
+        local low, high = lane(direction)
+        if low or high then return false end
+        if hit(rotate(direction, STEER_SIDE_ANGLE), 0, STEER_SIDE_PROBE_LENGTH) then return false end
+        if hit(rotate(direction, -STEER_SIDE_ANGLE), 0, STEER_SIDE_PROBE_LENGTH) then return false end
+        return true
     end
 
     local started = os.clock()
     local lastPosition, lastProgress = root.Position, started
-    local lockedSide, lockUntil = nil, 0
+    local commitDirection, commitUntil = nil, 0
+    local preferredSide, preferredUntil = nil, 0
+    local heading = nil
 
     while os.clock() - started < 10 do
         if generation ~= movementGeneration then return false, "Cancelled" end
@@ -957,56 +988,76 @@ local function directWalk(humanoid, root, target, generation)
             return true
         end
 
+        local now = os.clock()
         local toTarget = target.Position - root.Position
         toTarget = Vector3.new(toTarget.X, 0, toTarget.Z).Unit
+        heading = heading or toTarget
+        if preferredSide and now > preferredUntil then preferredSide = nil end
 
-        if lockedSide and os.clock() > lockUntil then lockedSide = nil end
+        local desired
+        if commitDirection and now < commitUntil then
+            desired = commitDirection -- keep the detour; no flip-flopping
+        else
+            commitDirection = nil
+            local jumpNow = false
 
-        -- Try straight first, then progressively sharper turns. Once a side is
-        -- chosen, keep to it briefly so the character doesn't dither.
-        local sides = lockedSide and {lockedSide, -lockedSide} or {1, -1}
-        local chosen, chosenSide = nil, nil
-        local jumpNow = false
-
-        for _, degrees in ipairs(STEER_ANGLES) do
-            for _, side in ipairs(degrees == 0 and {1} or sides) do
-                local direction = CFrame.Angles(0, math.rad(degrees * side), 0):VectorToWorldSpace(toTarget)
-                local low = probe(direction, -1.5)
-                local high = probe(direction, 1.5)
-                if not low and not high then
-                    chosen, chosenSide = direction, (degrees ~= 0) and side or nil
-                    break
-                elseif low and not high and degrees == 0 then
-                    -- low obstacle (step, curb, small prop): jump over it
-                    chosen, jumpNow = direction, true
-                    break
+            for _, degrees in ipairs(STEER_ANGLES) do
+                local sides
+                if degrees == 0 then
+                    sides = {1}
+                elseif preferredSide then
+                    sides = {preferredSide, -preferredSide}
+                else
+                    sides = {1, -1}
                 end
+
+                for _, side in ipairs(sides) do
+                    local direction = rotate(toTarget, degrees * side)
+                    if laneClear(direction) then
+                        desired = direction
+                        if degrees ~= 0 then
+                            commitDirection = direction
+                            commitUntil = now + STEER_COMMIT_TIME
+                            preferredSide = side
+                            preferredUntil = now + STEER_SIDE_MEMORY
+                        end
+                        break
+                    end
+                    if degrees == 0 then
+                        local low, high = lane(direction)
+                        if low and not high then
+                            desired, jumpNow = direction, true -- low obstacle
+                            break
+                        end
+                    end
+                end
+                if desired then break end
             end
-            if chosen then break end
+
+            if not desired then
+                -- boxed in: back away along the preferred side
+                local side = preferredSide or 1
+                desired = rotate(toTarget, 150 * side)
+                commitDirection, commitUntil = desired, now + STEER_COMMIT_TIME
+                preferredSide, preferredUntil = side, now + STEER_SIDE_MEMORY
+            end
+            if jumpNow then humanoid.Jump = true end
         end
 
-        if not chosen then
-            -- boxed in: turn away sharply
-            local side = lockedSide or 1
-            chosen = CFrame.Angles(0, math.rad(160 * side), 0):VectorToWorldSpace(toTarget)
-            chosenSide = side
-        end
-
-        if chosenSide then
-            lockedSide = chosenSide
-            lockUntil = os.clock() + 1.5
-        end
-        if jumpNow then humanoid.Jump = true end
-
-        humanoid:MoveTo(root.Position + chosen * 10)
+        -- Smooth the heading rather than snapping to the new direction.
+        heading = heading * (1 - STEER_SMOOTHING) + desired * STEER_SMOOTHING
+        heading = heading.Magnitude > 0.1 and heading.Unit or desired
+        humanoid:MoveTo(root.Position + heading * 12)
 
         if (root.Position - lastPosition).Magnitude >= 1 then
-            lastPosition, lastProgress = root.Position, os.clock()
-        elseif os.clock() - lastProgress >= 0.8 then
+            lastPosition, lastProgress = root.Position, now
+        elseif now - lastProgress >= 0.8 then
             humanoid.Jump = true
-            lockedSide = -(lockedSide or 1)
-            lockUntil = os.clock() + 2
-            lastProgress = os.clock()
+            local side = -(preferredSide or 1)
+            preferredSide, preferredUntil = side, now + STEER_SIDE_MEMORY
+            commitDirection = rotate(toTarget, 90 * side)
+            commitUntil = now + 1.2
+            lastProgress = now
         end
 
         task.wait(0.1)
