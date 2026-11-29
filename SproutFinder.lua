@@ -33,6 +33,21 @@ local HttpService = game:GetService("HttpService")
 local CoreGui = game:GetService("CoreGui")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local PathfindingService = game:GetService("PathfindingService")
+local VirtualUser = game:GetService("VirtualUser")
+
+-- Each execution gets a run id. Executing the script again (or a queued
+-- reload landing twice) makes older runs shut down instead of running
+-- duplicate loops, GUIs and ESP at the same time.
+local runEnv = _G
+if type(getgenv) == "function" then
+    local ok, env = pcall(getgenv)
+    if ok and type(env) == "table" then runEnv = env end
+end
+runEnv.__SproutFinderRun = (runEnv.__SproutFinderRun or 0) + 1
+local RUN_ID = runEnv.__SproutFinderRun
+local function isCurrentRun()
+    return runEnv.__SproutFinderRun == RUN_ID
+end
 
 local Player = Players.LocalPlayer
 local PlaceId = game.PlaceId
@@ -65,6 +80,14 @@ local AGENT_MAX_SLOPE = 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
 
+-- After a server hop the script stops unless it is re-run. To have it reload
+-- itself automatically, put the raw URL of your script here (needs an executor
+-- with queue_on_teleport). Leave "" if you use Delta's auto-execute instead.
+local SCRIPT_URL = ""
+
+local MAX_TARGET_SECONDS = 45     -- give up on a Sprout after this long
+local UNREACHABLE_COOLDOWN = 90   -- then ignore that Sprout for this long
+
 --==================================================
 -- VARIABLES
 --==================================================
@@ -88,6 +111,7 @@ local currentHive = nil
 local hiveStatus = "Checking hive ownership..."
 
 local currentTarget = nil
+local unreachable = setmetatable({}, {__mode = "k"}) -- Sprout -> ignore until os.clock()
 local movementEnabled = true
 local movementStatus = "Waiting for hive"
 local movementGeneration = 0
@@ -122,6 +146,41 @@ local function getExecutorFunction(name)
     if env and type(env[name]) == "function" then return env[name] end
     if type(_G[name]) == "function" then return _G[name] end
     return nil
+end
+
+local idledConnection = Player.Idled:Connect(function()
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end)
+end)
+
+local queueOnTeleportFunction = getExecutorFunction("queue_on_teleport")
+    or getExecutorFunction("queueonteleport")
+    or (type(queue_on_teleport) == "function" and queue_on_teleport)
+    or nil
+local reloadWarned = false
+
+local function queueReload()
+    if SCRIPT_URL == "" then
+        if not reloadWarned then
+            reloadWarned = true
+            notify("Auto-reload is off. Set SCRIPT_URL, or use Delta's auto-execute.")
+        end
+        return
+    end
+    if not queueOnTeleportFunction then
+        if not reloadWarned then
+            reloadWarned = true
+            notify("queue_on_teleport isn't available in this executor.")
+        end
+        return
+    end
+    pcall(function()
+        queueOnTeleportFunction(string.format(
+            'loadstring(game:HttpGet("%s?v=" .. os.time()))()', SCRIPT_URL
+        ))
+    end)
 end
 
 local isfileFunction = getExecutorFunction("isfile")
@@ -313,7 +372,7 @@ local function claimHive(hive, hiveID)
 end
 
 task.spawn(function()
-    while true do
+    while isCurrentRun() do
         if updateHiveOwnership() then
             task.wait(2)
         else
@@ -509,6 +568,7 @@ local function chooseTarget()
     local best, bestPriority, bestDistance = nil, math.huge, math.huge
     local current = nil
     for _, candidate in ipairs(getEligibleSprouts()) do
+        if (unreachable[candidate.instance] or 0) > os.clock() then continue end
         local priority = getPriorityIndex(candidate.type)
         local distance = (candidate.position - root.Position).Magnitude
         if candidate.instance == currentTarget then current = candidate end
@@ -731,6 +791,18 @@ local function findApproachPath(root, target, failedGoals)
         return nil, nil, "Character unavailable"
     end
 
+    -- Roblox docs: compute paths while grounded. A start point taken mid-jump
+    -- (e.g. right after the steering walk hopped) can make ComputeAsync fail.
+    local humanoid = getHumanoid()
+    local waited = 0
+    while humanoid and humanoid.FloorMaterial == Enum.Material.Air and waited < 2 do
+        task.wait(0.05)
+        waited += 0.05
+    end
+    if not root.Parent then
+        return nil, nil, "Character unavailable"
+    end
+
     local referenceY = math.max(target.Position.Y, root.Position.Y)
     local candidates = getApproachPositions(target.Position, root.Position)
 
@@ -858,8 +930,10 @@ local function findApproachPath(root, target, failedGoals)
             table.insert(parts, label .. " x" .. count)
         end
         warn(string.format(
-            "[Sprout Path] FAILED | root=%s target=%s groundedCandidates=%d | %s",
-            tostring(root.Position), tostring(target.Position), #grounded,
+            "[Sprout Path] FAILED | root=%s target=%s dist=%.0f streaming=%s groundedCandidates=%d | %s",
+            tostring(root.Position), tostring(target.Position),
+            (target.Position - root.Position).Magnitude,
+            tostring(workspace.StreamingEnabled), #grounded,
             table.concat(parts, ", ")
         ))
     end
@@ -1090,6 +1164,7 @@ local function startMovingTo(target)
             local failedGoals = {}       -- approach points that got us stuck
             local stuckStreak = 0        -- consecutive stuck/timeout routes
             local blockedReplans = 0     -- replans caused by Blocked events
+            local sessionStart = os.clock()
 
             local function disconnectBlocked()
                 if activeBlockedConnection then
@@ -1118,6 +1193,13 @@ local function startMovingTo(target)
                 if flatDistance(root.Position, target.Position) <= TARGET_REACHED_DISTANCE then
                     humanoid:MoveTo(root.Position)
                     movementStatus = "Reached target"
+                    break
+                end
+
+                if os.clock() - sessionStart > MAX_TARGET_SECONDS then
+                    unreachable[target] = os.clock() + UNREACHABLE_COOLDOWN
+                    humanoid:MoveTo(root.Position)
+                    movementStatus = "Gave up on target"
                     break
                 end
 
@@ -1256,6 +1338,7 @@ local function startMovingTo(target)
             warn("[Sprout Movement] " .. tostring(err))
             if generation == movementGeneration then
                 movementStatus = "Movement error"
+                task.wait(2) -- cooldown: currentTarget stays set, so no instant restart
             end
         end
 
@@ -1267,6 +1350,7 @@ local function startMovingTo(target)
                 if movementStatus ~= "Waiting for hive" and
                     movementStatus ~= "Waiting for character" and
                     movementStatus ~= "Target lost" and
+                    movementStatus ~= "Gave up on target" and
                     movementStatus ~= "Movement error" then
                     movementStatus = "Idle"
                 end
@@ -1279,7 +1363,7 @@ end
 -- TARGET SELECTION LOOP
 --==================================================
 task.spawn(function()
-    while true do
+    while isCurrentRun() do
         if movementEnabled and updateHiveOwnership() then
             local targetData = chooseTarget()
             if targetData then
@@ -1400,6 +1484,7 @@ local function hopToRandomServer(force, resetAfterLoot)
         end
 
         notify("Joining random server...")
+        queueReload()
         local teleportOK, teleportError = pcall(function()
             TeleportService:TeleportToPlaceInstance(PlaceId, targetServer.id, Player)
         end)
@@ -1416,6 +1501,9 @@ end
 --==================================================
 local oldGui = CoreGui:FindFirstChild("SproutFinderControls")
 if oldGui then oldGui:Destroy() end
+
+local previousGui = CoreGui:FindFirstChild("SproutFinderControls")
+if previousGui then previousGui:Destroy() end
 
 local screen = Instance.new("ScreenGui")
 screen.Name = "SproutFinderControls"
@@ -1755,7 +1843,7 @@ notify("Sprout Finder loaded. Checking hive ownership...")
 --==================================================
 task.spawn(function()
     noSproutSince = os.clock()
-    while true do
+    while isCurrentRun() do
         local ok, found = pcall(scan)
         if ok then
             local ownsHive = updateHiveOwnership()
@@ -1803,6 +1891,12 @@ task.spawn(function()
         movementLabel.Text = "MOVEMENT: " .. movementStatus
         task.wait(REFRESH_RATE)
     end
+
+    -- A newer execution took over: tear this run down.
+    movementGeneration += 1
+    for sprout in pairs(Tracked) do removeESP(sprout) end
+    pcall(function() idledConnection:Disconnect() end)
+    pcall(function() screen:Destroy() end)
 end)
 
 notify("Sprout Finder initialized!")
