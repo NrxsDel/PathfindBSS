@@ -85,6 +85,7 @@ local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
 -- with queue_on_teleport). Leave "" if you use Delta's auto-execute instead.
 local SCRIPT_URL = ""
 
+local STOP_DISTANCE = 3             -- how close (horizontal studs) you want to end up to the Sprout
 local FINAL_APPROACH_DISTANCE = 18 -- within this (horizontal studs) and with a clear line, walk straight at the Sprout
 
 --==================================================
@@ -988,7 +989,7 @@ local function finalApproach(humanoid, root, target, generation)
         if generation ~= movementGeneration then return false, "Cancelled" end
         if not root.Parent or humanoid.Health <= 0 then return false, "Character unavailable" end
         if not targetIsValid(target) then return false, "Target lost" end
-        if flatDistance(root.Position, target.Position) <= TARGET_REACHED_DISTANCE then
+        if flatDistance(root.Position, target.Position) <= STOP_DISTANCE then
             return true
         end
         if not hasClearLine(root, target) then return false, "Line blocked" end
@@ -1261,7 +1262,7 @@ local function startMovingTo(target)
                     break
                 end
 
-                if flatDistance(root.Position, target.Position) <= TARGET_REACHED_DISTANCE then
+                if flatDistance(root.Position, target.Position) <= STOP_DISTANCE then
                     humanoid:MoveTo(root.Position)
                     movementStatus = "Reached target"
                     break
@@ -1281,6 +1282,14 @@ local function startMovingTo(target)
                     end
                     approachCooldownUntil = os.clock() + 4
                     lastTargetPosition = nil
+                end
+
+                -- Close enough: the straight approach wasn't possible (blocked line)
+                -- or stalled, so accept being within TARGET_REACHED_DISTANCE.
+                if flatDistance(root.Position, target.Position) <= TARGET_REACHED_DISTANCE then
+                    humanoid:MoveTo(root.Position)
+                    movementStatus = "Reached target"
+                    break
                 end
 
                 local targetMoved = lastTargetPosition ~= nil and
@@ -1371,7 +1380,7 @@ local function startMovingTo(target)
                             break
                         end
 
-                        if flatDistance(root.Position, target.Position) <= TARGET_REACHED_DISTANCE then
+                        if flatDistance(root.Position, target.Position) <= STOP_DISTANCE then
                             humanoid:MoveTo(root.Position)
                             movementStatus = "Reached target"
                             break
