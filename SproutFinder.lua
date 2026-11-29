@@ -85,8 +85,7 @@ local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
 -- with queue_on_teleport). Leave "" if you use Delta's auto-execute instead.
 local SCRIPT_URL = ""
 
-local MAX_TARGET_SECONDS = 45     -- give up on a Sprout after this long
-local UNREACHABLE_COOLDOWN = 90   -- then ignore that Sprout for this long
+local FINAL_APPROACH_DISTANCE = 18 -- within this (horizontal studs) and with a clear line, walk straight at the Sprout
 
 --==================================================
 -- VARIABLES
@@ -111,7 +110,6 @@ local currentHive = nil
 local hiveStatus = "Checking hive ownership..."
 
 local currentTarget = nil
-local unreachable = setmetatable({}, {__mode = "k"}) -- Sprout -> ignore until os.clock()
 local movementEnabled = true
 local movementStatus = "Waiting for hive"
 local movementGeneration = 0
@@ -568,7 +566,6 @@ local function chooseTarget()
     local best, bestPriority, bestDistance = nil, math.huge, math.huge
     local current = nil
     for _, candidate in ipairs(getEligibleSprouts()) do
-        if (unreachable[candidate.instance] or 0) > os.clock() then continue end
         local priority = getPriorityIndex(candidate.type)
         local distance = (candidate.position - root.Position).Magnitude
         if candidate.instance == currentTarget then current = candidate end
@@ -941,6 +938,76 @@ local function findApproachPath(root, target, failedGoals)
     return nil, nil, summary
 end
 
+local function makeRayParams(target)
+    local ignore = {SproutFolder, target}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr.Character then table.insert(ignore, plr.Character) end
+    end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = ignore
+    params.IgnoreWater = true
+    params.RespectCanCollide = true
+    return params
+end
+
+-- True when you can walk straight at the Sprout: nothing solid in the way at
+-- knee/head height, and continuous ground (no gap or cliff) along the line.
+local function hasClearLine(root, target)
+    local params = makeRayParams(target)
+    local from = root.Position
+    local goal = Vector3.new(target.Position.X, from.Y, target.Position.Z)
+    local delta = goal - from
+
+    for _, height in ipairs({-1.5, 1.5}) do
+        if workspace:Raycast(from + Vector3.new(0, height, 0), delta, params) then
+            return false
+        end
+    end
+
+    local feetY = from.Y - 3
+    for _, fraction in ipairs({0.33, 0.66, 1}) do
+        local point = from + delta * fraction
+        local ground = workspace:Raycast(
+            Vector3.new(point.X, from.Y + 2, point.Z), Vector3.new(0, -12, 0), params
+        )
+        if not ground or math.abs(ground.Position.Y - feetY) > 5 then
+            return false
+        end
+    end
+    return true
+end
+
+-- Last few studs: head straight for the Sprout instead of following path
+-- waypoints (which can swing sideways around the approach point).
+local function finalApproach(humanoid, root, target, generation)
+    local started = os.clock()
+    local lastPosition, lastProgress = root.Position, started
+
+    while os.clock() - started < 6 do
+        if generation ~= movementGeneration then return false, "Cancelled" end
+        if not root.Parent or humanoid.Health <= 0 then return false, "Character unavailable" end
+        if not targetIsValid(target) then return false, "Target lost" end
+        if flatDistance(root.Position, target.Position) <= TARGET_REACHED_DISTANCE then
+            return true
+        end
+        if not hasClearLine(root, target) then return false, "Line blocked" end
+
+        humanoid:MoveTo(Vector3.new(target.Position.X, root.Position.Y, target.Position.Z))
+
+        local now = os.clock()
+        if (root.Position - lastPosition).Magnitude >= 1 then
+            lastPosition, lastProgress = root.Position, now
+        elseif now - lastProgress >= 2.5 then
+            return false, "No progress"
+        elseif now - lastProgress >= 1 then
+            humanoid.Jump = true
+        end
+        task.wait(0.05)
+    end
+    return false, "Final approach timeout"
+end
+
 local function moveToWaypoint(humanoid, root, waypoint, generation, target)
     if generation ~= movementGeneration then
         return false, "Cancelled"
@@ -975,6 +1042,10 @@ local function moveToWaypoint(humanoid, root, waypoint, generation, target)
 
         if flatDistance(root.Position, target.Position) <= TARGET_REACHED_DISTANCE then
             return true
+        end
+        if flatDistance(root.Position, target.Position) <= FINAL_APPROACH_DISTANCE and
+            hasClearLine(root, target) then
+            return true, "Near"
         end
         if flatDistance(root.Position, waypoint.Position) <= WAYPOINT_REACHED_DISTANCE and
             math.abs(root.Position.Y - waypoint.Position.Y) <= 8 then
@@ -1164,7 +1235,7 @@ local function startMovingTo(target)
             local failedGoals = {}       -- approach points that got us stuck
             local stuckStreak = 0        -- consecutive stuck/timeout routes
             local blockedReplans = 0     -- replans caused by Blocked events
-            local sessionStart = os.clock()
+            local approachCooldownUntil = 0 -- pause the straight-line final approach after it fails
 
             local function disconnectBlocked()
                 if activeBlockedConnection then
@@ -1196,11 +1267,20 @@ local function startMovingTo(target)
                     break
                 end
 
-                if os.clock() - sessionStart > MAX_TARGET_SECONDS then
-                    unreachable[target] = os.clock() + UNREACHABLE_COOLDOWN
-                    humanoid:MoveTo(root.Position)
-                    movementStatus = "Gave up on target"
-                    break
+                if os.clock() >= approachCooldownUntil and
+                    flatDistance(root.Position, target.Position) <= FINAL_APPROACH_DISTANCE and
+                    hasClearLine(root, target) then
+                    disconnectBlocked()
+                    movementStatus = "Final approach"
+                    local arrived = finalApproach(humanoid, root, target, generation)
+                    if generation ~= movementGeneration then break end
+                    if arrived then
+                        humanoid:MoveTo(root.Position)
+                        movementStatus = "Reached target"
+                        break
+                    end
+                    approachCooldownUntil = os.clock() + 4
+                    lastTargetPosition = nil
                 end
 
                 local targetMoved = lastTargetPosition ~= nil and
@@ -1277,6 +1357,7 @@ local function startMovingTo(target)
                                 break
                             end
 
+                            if reason == "Near" then break end
                             if flatDistance(root.Position, target.Position) <= TARGET_REACHED_DISTANCE then
                                 break
                             end
@@ -1350,7 +1431,6 @@ local function startMovingTo(target)
                 if movementStatus ~= "Waiting for hive" and
                     movementStatus ~= "Waiting for character" and
                     movementStatus ~= "Target lost" and
-                    movementStatus ~= "Gave up on target" and
                     movementStatus ~= "Movement error" then
                     movementStatus = "Idle"
                 end
