@@ -80,6 +80,9 @@ local AGENT_MAX_SLOPE = 45
 local ESP_COLOR = Color3.fromRGB(80, 255, 120)
 local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
 
+local SCRIPT_VERSION = "Fix14"   -- shown in the GUI, the console and error lines so you can tell which build is running
+local SHOW_PATH_VISUAL = true    -- draw the planned route in the world (also toggled by the PATH VIZ button)
+
 -- After a server hop the script stops unless it is re-run. To have it reload
 -- itself automatically, put the raw URL of your script here (needs an executor
 -- with queue_on_teleport). Leave "" if you use Delta's auto-execute instead.
@@ -87,7 +90,7 @@ local SCRIPT_URL = ""
 
 local STOP_DISTANCE = 3             -- how close (horizontal studs) you want to end up to the Sprout
 local MAX_STRAIGHT_DISTANCE = 0   -- walk straight (no pathfinding) when the whole line is clear and shorter than this
-local FINAL_APPROACH_DISTANCE = 18 -- within this (horizontal studs) and with a clear line, walk straight at the Sprout
+local FINAL_APPROACH_DISTANCE = 0 -- within this (horizontal studs) and with a clear line, walk straight at the Sprout
 
 --==================================================
 -- VARIABLES
@@ -112,6 +115,7 @@ local currentHive = nil
 local hiveStatus = "Checking hive ownership..."
 
 local currentTarget = nil
+local pathVizFolder = nil -- folder holding the route visuals
 local movementEnabled = true
 local movementStatus = "Waiting for hive"
 local movementGeneration = 0
@@ -669,7 +673,95 @@ end
 --==================================================
 -- PATHFINDING-FIRST MOVEMENT HELPERS
 --==================================================
+--==================================================
+-- ROUTE VISUALISATION
+--==================================================
+-- Green  = pathfinding route          Cyan   = straight route (shortcut)
+-- Red    = final approach             Orange = steering fallback (no path)
+-- Yellow dots = jump waypoints        White ball = destination
+local VIZ_PATH     = Color3.fromRGB(0, 255, 100)
+local VIZ_STRAIGHT = Color3.fromRGB(0, 200, 255)
+local VIZ_APPROACH = Color3.fromRGB(255, 70, 70)
+local VIZ_STEER    = Color3.fromRGB(255, 150, 0)
+local VIZ_JUMP     = Color3.fromRGB(255, 220, 0)
+local VIZ_GOAL     = Color3.fromRGB(255, 255, 255)
+
+local function getPathVizFolder()
+    if pathVizFolder and pathVizFolder.Parent then
+        return pathVizFolder
+    end
+    local old = workspace:FindFirstChild("SproutFinderPathViz")
+    if old then old:Destroy() end
+    pathVizFolder = Instance.new("Folder")
+    pathVizFolder.Name = "SproutFinderPathViz"
+    pathVizFolder.Parent = workspace
+    return pathVizFolder
+end
+
+local function clearPathViz()
+    if pathVizFolder then
+        pcall(function() pathVizFolder:ClearAllChildren() end)
+    end
+end
+
+local function vizPart(size, cframe, color, shape)
+    local part = Instance.new("Part")
+    part.Anchored = true
+    part.CanCollide = false
+    part.CanTouch = false
+    part.CanQuery = false -- raycasts and queries ignore it
+    part.CastShadow = false
+    part.Material = Enum.Material.Neon
+    part.Color = color
+    part.Size = size
+    if shape then part.Shape = shape end
+    part.CFrame = cframe
+    part.Parent = getPathVizFolder()
+    return part
+end
+
+local function drawLine(a, b, color)
+    local delta = b - a
+    local length = delta.Magnitude
+    if length < 0.2 then return end
+    vizPart(Vector3.new(0.3, 0.3, length), CFrame.lookAt(a + delta / 2, b), color)
+end
+
+local function drawDot(position, color, size)
+    vizPart(Vector3.new(size, size, size), CFrame.new(position), color, Enum.PartType.Ball)
+end
+
+-- route: list of {Position, Action}
+local function drawRoute(route, color)
+    if not SHOW_PATH_VISUAL then return end
+    pcall(function()
+        clearPathViz()
+        local lift = Vector3.new(0, 0.6, 0)
+        for index = 1, #route do
+            local position = route[index].Position + lift
+            if index > 1 then
+                drawLine(route[index - 1].Position + lift, position, color)
+            end
+            local isJump = route[index].Action == Enum.PathWaypointAction.Jump
+            drawDot(position, isJump and VIZ_JUMP or color, isJump and 1.2 or 0.8)
+        end
+        local last = route[#route]
+        if last then drawDot(last.Position + lift, VIZ_GOAL, 1.6) end
+    end)
+end
+
+local function drawSimple(from, to, color)
+    if not SHOW_PATH_VISUAL then return end
+    pcall(function()
+        clearPathViz()
+        local lift = Vector3.new(0, 0.6, 0)
+        drawLine(from + lift, to + lift, color)
+        drawDot(to + lift, VIZ_GOAL, 1.6)
+    end)
+end
+
 local function stopMovement()
+    clearPathViz()
     movementGeneration += 1
     currentTarget = nil
     movementStatus = "Idle"
@@ -717,6 +809,7 @@ end
 -- Raycast filter that ignores every player's character and the Sprouts.
 local function makeRayParams(target)
     local ignore = {SproutFolder, target}
+    if pathVizFolder then table.insert(ignore, pathVizFolder) end
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr.Character then table.insert(ignore, plr.Character) end
     end
@@ -848,7 +941,7 @@ local function findApproachPath(root, target, failedGoals)
                 table.insert(parts, label .. " x" .. count)
             end
             warn(string.format(
-                "[Sprout Path] FAILED (%s) | root=%s target=%s dist=%.0f streaming=%s groundedCandidates=%d | %s",
+                "[Sprout Path " .. SCRIPT_VERSION .. "] FAILED (%s) | root=%s target=%s dist=%.0f streaming=%s groundedCandidates=%d | %s",
                 tostring(reason), tostring(root.Position), tostring(target.Position),
                 (target.Position - root.Position).Magnitude,
                 tostring(workspace.StreamingEnabled), #grounded,
@@ -1580,6 +1673,7 @@ local function startMovingTo(target)
                     os.clock() >= approachCooldownUntil and
                     hasClearLine(root, target, rayParams) then
                     movementStatus = "Final approach"
+                    drawSimple(root.Position, target.Position, VIZ_APPROACH)
                     local arrived = finalApproach(humanoid, root, target, generation)
                     if generation ~= movementGeneration then break end
                     if arrived then
@@ -1610,6 +1704,7 @@ local function startMovingTo(target)
                                 {Position = root.Position, Action = Enum.PathWaypointAction.Walk, Index = 1},
                                 {Position = target.Position, Action = Enum.PathWaypointAction.Walk, Index = 2},
                             }
+                            drawRoute(route, VIZ_STRAIGHT)
                             local state = {
                                 index = 2,
                                 isStraight = true,
@@ -1641,11 +1736,13 @@ local function startMovingTo(target)
                     if not path then
                         table.clear(failedGoals) -- retry every approach point next time
                         movementStatus = "No route (" .. tostring(pathError) .. "), steering around obstacles"
+                        drawSimple(root.Position, target.Position, VIZ_STEER)
                         local walked = directWalk(humanoid, root, target, generation)
                         if generation ~= movementGeneration then break end
                         if not walked then task.wait(PATH_RETRY_DELAY) end
                     else
                         local route = nudgeRoute(smoothWaypoints(waypoints, rayParams), rayParams)
+                        drawRoute(route, VIZ_PATH)
                         local state = {index = 2, noStraightUntil = straightCooldownUntil}
 
                         movementStatus = "Following path"
@@ -1669,6 +1766,7 @@ local function startMovingTo(target)
                                 if stuckStreak >= 2 then
                                     stuckStreak = 0
                                     movementStatus = "Stuck - steering around obstacle"
+                                    drawSimple(root.Position, target.Position, VIZ_STEER)
                                     directWalk(humanoid, root, target, generation)
                                     if generation ~= movementGeneration then break end
                                 end
@@ -1682,6 +1780,8 @@ local function startMovingTo(target)
                 task.wait(0.05)
             end
         end, debug.traceback)
+
+        if generation == movementGeneration then clearPathViz() end
 
         if not ok then
             warn("[Sprout Movement] " .. tostring(err))
@@ -1916,6 +2016,31 @@ local stopButton = makeButton(screen, "StopButton", "STOP",
 local menuButton = makeButton(screen, "MenuButton", "MENU",
     UDim2.fromOffset(112, 42), UDim2.new(1, -124, 0, 144), Color3.fromRGB(45, 80, 145))
 
+local versionLabel = Instance.new("TextLabel")
+versionLabel.Name = "BuildVersion"
+versionLabel.Size = UDim2.fromOffset(190, 24)
+versionLabel.AnchorPoint = Vector2.new(1, 0)
+versionLabel.Position = UDim2.new(1, -12, 0, 192)
+versionLabel.BackgroundColor3 = Color3.fromRGB(20, 25, 20)
+versionLabel.BackgroundTransparency = 0.1
+versionLabel.TextColor3 = Color3.fromRGB(255, 220, 120)
+versionLabel.TextSize = 12
+versionLabel.Font = Enum.Font.GothamBold
+versionLabel.Text = "BUILD: " .. SCRIPT_VERSION
+versionLabel.Parent = screen
+addCorner(versionLabel, 8)
+
+local pathVizButton = makeButton(screen, "PathVizToggle",
+    "PATH VIZ: " .. (SHOW_PATH_VISUAL and "ON" or "OFF"),
+    UDim2.fromOffset(190, 30), UDim2.new(1, -12, 0, 220), Color3.fromRGB(45, 110, 90))
+pathVizButton.AnchorPoint = Vector2.new(1, 0)
+pathVizButton.TextSize = 12
+pathVizButton.MouseButton1Click:Connect(function()
+    SHOW_PATH_VISUAL = not SHOW_PATH_VISUAL
+    pathVizButton.Text = "PATH VIZ: " .. (SHOW_PATH_VISUAL and "ON" or "OFF")
+    if not SHOW_PATH_VISUAL then clearPathViz() end
+end)
+
 --==================================================
 -- SETTINGS MENU
 --==================================================
@@ -1933,7 +2058,7 @@ local menuTitle = Instance.new("TextLabel")
 menuTitle.Size = UDim2.new(1, -20, 0, 35)
 menuTitle.Position = UDim2.fromOffset(10, 8)
 menuTitle.BackgroundTransparency = 1
-menuTitle.Text = "SPROUT FINDER SETTINGS"
+menuTitle.Text = "SPROUT FINDER SETTINGS  |  " .. SCRIPT_VERSION
 menuTitle.TextColor3 = Color3.new(1, 1, 1)
 menuTitle.Font = Enum.Font.GothamBold
 menuTitle.TextSize = 17
@@ -2184,7 +2309,8 @@ end)
 loadFieldZones()
 showTab("FIELDS")
 updateStopButton()
-notify("Sprout Finder loaded. Checking hive ownership...")
+print("[Sprout Finder] build " .. SCRIPT_VERSION .. " loaded")
+notify("Sprout Finder " .. SCRIPT_VERSION .. " loaded. Checking hive ownership...")
 
 --==================================================
 -- AUTOMATIC SERVER HOP LOOP
@@ -2244,6 +2370,7 @@ task.spawn(function()
     movementGeneration += 1
     for sprout in pairs(Tracked) do removeESP(sprout) end
     pcall(function() idledConnection:Disconnect() end)
+    pcall(function() if pathVizFolder then pathVizFolder:Destroy() end end)
     pcall(function() screen:Destroy() end)
 end)
 
