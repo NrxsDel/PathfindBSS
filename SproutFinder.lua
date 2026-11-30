@@ -86,7 +86,7 @@ local SETTINGS_FILE = "SproutFinder_FieldSettings.json"
 local SCRIPT_URL = ""
 
 local STOP_DISTANCE = 3             -- how close (horizontal studs) you want to end up to the Sprout
-local MAX_STRAIGHT_DISTANCE = 120   -- walk straight (no pathfinding) when the whole line is clear and shorter than this
+local MAX_STRAIGHT_DISTANCE = 0   -- walk straight (no pathfinding) when the whole line is clear and shorter than this
 local FINAL_APPROACH_DISTANCE = 18 -- within this (horizontal studs) and with a clear line, walk straight at the Sprout
 
 --==================================================
